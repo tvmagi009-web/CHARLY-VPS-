@@ -316021,10 +316021,35 @@ menu_slipstream() {
 
 charly_estado_motor() {
     local unidad="$1" binario="$2" proceso="$3"
-    if [[ ! -x "$binario" ]] && ! systemctl cat "$unidad" >/dev/null 2>&1; then
-        printf 'NO INSTALADO'
-    elif systemctl is-active --quiet "$unidad" || pgrep -x "$proceso" >/dev/null 2>&1; then
+    local proceso_corto="${proceso:0:15}" u
+    local instalada=0 activa=0
+    local -a unidades=("$unidad")
+
+    # Slipstream puede estar registrado con nombres distintos según
+    # la instalación. El menú debe detectar el servicio real.
+    if [[ "$proceso" == "slipstream-server" ]]; then
+        unidades+=("slipgate-slipstream.service" "slipgate-charly.service")
+    fi
+
+    [[ -x "$binario" ]] && instalada=1
+
+    for u in "${unidades[@]}"; do
+        if systemctl cat "$u" >/dev/null 2>&1; then
+            instalada=1
+        fi
+        if systemctl is-active --quiet "$u" 2>/dev/null; then
+            activa=1
+        fi
+    done
+
+    # Linux limita /proc/PID/comm a 15 caracteres; por eso
+    # slipstream-server normalmente aparece como slipstream-serv.
+    if (( activa == 1 )) || \
+       pgrep -x "$proceso" >/dev/null 2>&1 || \
+       pgrep -x "$proceso_corto" >/dev/null 2>&1; then
         printf 'ON'
+    elif (( instalada == 0 )); then
+        printf 'NO INSTALADO'
     else
         printf 'OFF'
     fi
