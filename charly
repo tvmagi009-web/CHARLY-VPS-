@@ -602,8 +602,13 @@ detalles_usuarios_ssh() {
 
 monitor_usuarios_ssh() {
     local db="/etc/CHARLY/config/ssh_users.db"
-    local u pass fecha limite datos conexiones segundos tiempo estado tecla
-    local pid edad pids_dropbear
+    local u pass fecha limite datos conexiones segundos estado tiempo tecla
+    local tmp_ps tmp_db tmp_drop pid edad
+
+    tmp_ps=$(mktemp) || return 1
+    tmp_db=$(mktemp) || { rm -f "$tmp_ps"; return 1; }
+    tmp_drop=$(mktemp) || { rm -f "$tmp_ps" "$tmp_db"; return 1; }
+    trap 'rm -f "$tmp_ps" "$tmp_db" "$tmp_drop"' RETURN
 
     while true; do
         clear
@@ -615,76 +620,68 @@ monitor_usuarios_ssh() {
             "USUARIO" "ESTADO" "CNX/LIM" "TIEMPO" "VEL" "CONSUMO"
         linea
 
-        if [[ -f "$db" ]]; then
-            while IFS=$'\t' read -r u pass fecha limite || [[ -n "$u" ]]; do
-                [[ -n "$u" ]] || continue
+        : > "$tmp_ps"
+        ps -eo user,pid,etimes,args --no-headers > "$tmp_ps" 2>/dev/null
 
-                # OpenSSH: cuenta sesiones cuyo proceso pertenece al usuario.
-                datos=$(ps -eo user,pid,etimes,args | awk -v u="$u" '
-                    $1 == u && $4 == "sshd:" &&
-                    index($5,u) == 1 &&
-                    (length($5) == length(u) ||
-                     substr($5,length(u)+1,1) == "@") {
-                        n++
-                        if ($3 > max) max=$3
-                    }
-                    END { printf "%d %d", n, max }
-                ')
-
-                read -r conexiones segundos <<< "$datos"
-                conexiones=${conexiones:-0}
-                segundos=${segundos:-0}
-
-                # Dropbear/BHTTP: reconstruye las sesiones autenticadas
-                # aplicando también los eventos Exit. Los procesos Dropbear
-                # se ejecutan como root, por eso no se buscan por propietario.
-                if command -v journalctl >/dev/null 2>&1; then
-                    pids_dropbear=$(python3 - "$u" <<'PY_DROPBEAR_ACTIVE'
-import json, os, re, subprocess, sys
-user = sys.argv[1]
-try:
-    raw = subprocess.check_output(
-        ["journalctl", "-t", "dropbear", "-o", "json", "--no-pager"],
-        text=True, stderr=subprocess.DEVNULL)
-except (OSError, subprocess.CalledProcessError):
-    raw = ""
+        # Consultar el journal de Dropbear una sola vez por actualización.
+        : > "$tmp_drop"
+        if command -v journalctl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+            journalctl -t dropbear -o json --no-pager 2>/dev/null |
+            python3 -c '
+import json, re, sys, os
 active = {}
-for line in raw.splitlines():
+for line in sys.stdin:
     try:
         msg = str(json.loads(line).get("MESSAGE", ""))
-    except (ValueError, TypeError):
+    except Exception:
         continue
     m = re.search(r"\[(\d+)\]", msg)
     if not m:
         continue
     pid = m.group(1)
-    auth = re.search(r"Password auth succeeded for '([^']+)'", msg)
+    auth = re.search(r"Password auth succeeded for '\''([^'\'']+)'\''", msg)
     done = re.search(r"Exit \(([^)]+)\)", msg)
     if auth:
         active[pid] = auth.group(1)
     elif done:
         active.pop(pid, None)
-for pid, owner in active.items():
-    if owner != user or not os.path.exists("/proc/" + pid):
-        continue
-    try:
-        cmd = open("/proc/" + pid + "/cmdline", "rb").read().replace(b"\0", b" ")
-    except OSError:
-        continue
-    if b"dropbear" in cmd:
-        print(pid)
-PY_DROPBEAR_ACTIVE
-                    )
+for pid, user in active.items():
+    if os.path.exists("/proc/" + pid):
+        try:
+            cmd = open("/proc/" + pid + "/cmdline", "rb").read()
+        except OSError:
+            continue
+        if b"dropbear" in cmd:
+            print(user + "\t" + pid)
+' > "$tmp_drop"
+        fi
 
-                    while IFS= read -r pid; do
-                        [[ "$pid" =~ ^[0-9]+$ ]] || continue
-                        kill -0 "$pid" 2>/dev/null || continue
-                        edad=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')
-                        [[ "$edad" =~ ^[0-9]+$ ]] || edad=0
-                        conexiones=$((conexiones + 1))
-                        (( edad > segundos )) && segundos=$edad
-                    done <<< "$pids_dropbear"
-                fi
+        if [[ -f "$db" ]]; then
+            while IFS=$'\t' read -r u pass fecha limite || [[ -n "$u" ]]; do
+                [[ -n "$u" ]] || continue
+
+                # Una sola instantánea de procesos SSH sirve para todos los usuarios.
+                datos=$(awk -v u="$u" '
+                    $1 == u && $4 == "sshd:" &&
+                    index($5,u) == 1 &&
+                    (length($5) == length(u) || substr($5,length(u)+1,1) == "@") {
+                        n++
+                        if ($3 > max) max=$3
+                    }
+                    END { printf "%d %d", n, max }
+                ' "$tmp_ps")
+                read -r conexiones segundos <<< "$datos"
+                conexiones=${conexiones:-0}
+                segundos=${segundos:-0}
+
+                # Sumar sesiones Dropbear identificadas en la única lectura del journal.
+                while IFS=$'\t' read -r drop_user pid; do
+                    [[ "$drop_user" == "$u" && "$pid" =~ ^[0-9]+$ ]] || continue
+                    edad=$(awk -v p="$pid" '$2 == p {print $3; exit}' "$tmp_ps")
+                    [[ "$edad" =~ ^[0-9]+$ ]] || edad=0
+                    ((conexiones++))
+                    (( edad > segundos )) && segundos=$edad
+                done < "$tmp_drop"
 
                 if (( conexiones > 0 )); then
                     estado="${G}ONLINE${N}"
@@ -694,13 +691,10 @@ PY_DROPBEAR_ACTIVE
                     estado="${R}OFFLINE${N}"
                     tiempo="--"
                 fi
-
                 [[ -n "$limite" ]] || limite="—"
-
                 printf " %-14s " "$u"
                 echo -ne "$estado"
-                printf "%*s%-9s %-12s %-8s %-10s\n" \
-                    "$((10-${#estado}+${#estado}-10))" "" \
+                printf " %-9s %-12s %-8s %-10s\n" \
                     "${conexiones}/${limite}" "$tiempo" "--" "--"
             done < "$db"
         else
@@ -712,11 +706,13 @@ PY_DROPBEAR_ACTIVE
         echo -e " ${Y}Actualización automática cada 3 segundos${N}"
         echo -e " ${R}[Q]${N} Salir del monitor"
         linea
-
         tecla=""
         read -r -t 3 -p " ➜ " tecla || true
-        [[ "${tecla,,}" == "q" ]] && return
+        [[ "${tecla,,}" == "q" ]] && break
     done
+
+    rm -f "$tmp_ps" "$tmp_db" "$tmp_drop"
+    trap - RETURN
 }
 
 # ===== CHARLY: CONTROL DE MULTICONEXIONES SSH/DROPBEAR =====
