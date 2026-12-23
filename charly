@@ -735,10 +735,22 @@ charly_monitor_multilogin_instalar() {
     tmp=$(mktemp) || return 1
     cat > "$tmp" <<'CHARLY_MONITOR'
 #!/usr/bin/env python3
-import json, os, pwd, re, signal, subprocess, sys, time
+import json
+import os
+import pwd
+import re
+import signal
+import subprocess
+import sys
+import time
+
 DB = "/etc/CHARLY/config/ssh_users.db"
 LOG = "/var/log/charly-ssh-monitor.log"
 INTERVAL = 5
+
+# Cache Dropbear session state; after the first read, consume only new journal entries.
+DROPBEAR_CURSOR = None
+DROPBEAR_ACTIVE = {}
 
 
 def log(msg):
@@ -774,9 +786,9 @@ def limits():
 
 
 def proc_start(pid):
-    # Campo 22 de /proc/PID/stat: instante de inicio del proceso.
     try:
-        raw = open(f"/proc/{pid}/stat", encoding="utf-8").read()
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            raw = f.read()
         tail = raw[raw.rfind(")") + 2:].split()
         return int(tail[19])
     except (OSError, ValueError, IndexError):
@@ -785,56 +797,90 @@ def proc_start(pid):
 
 def is_dropbear_session(pid):
     try:
-        raw = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read().replace(b"\0", b" ").decode(errors="replace")
         return "dropbear" in raw
     except OSError:
         return False
 
 
+def _apply_dropbear_event(item):
+    msg = str(item.get("MESSAGE", ""))
+    m_pid = re.search(r"\[(\d+)\]", msg)
+    pid_text = m_pid.group(1) if m_pid else str(item.get("_PID", ""))
+    if not pid_text.isdigit():
+        return
+    pid = int(pid_text)
+    auth = re.search(r"Password auth succeeded for '([^']+)'", msg)
+    done = re.search(r"Exit \(([^)]+)\)", msg)
+    if auth:
+        DROPBEAR_ACTIVE[pid] = auth.group(1)
+    elif done:
+        DROPBEAR_ACTIVE.pop(pid, None)
+
+
 def dropbear_sessions():
-    """Mapea PID->usuario con eventos auth/Exit de syslog dropbear.
-    Si journalctl falla, no inventa sesiones ni mata procesos Dropbear.
-    """
+    """Lee el journal completo solo al iniciar; luego procesa eventos nuevos."""
+    global DROPBEAR_CURSOR
+
+    cmd = [
+        "journalctl", "-t", "dropbear", "-o", "json",
+        "--no-pager", "--show-cursor"
+    ]
+    if DROPBEAR_CURSOR:
+        cmd.append("--after-cursor=" + DROPBEAR_CURSOR)
+
     try:
         raw = subprocess.check_output(
-            ["journalctl", "-t", "dropbear", "-o", "json", "--no-pager"],
-            text=True, stderr=subprocess.DEVNULL
+            cmd, text=True, stderr=subprocess.DEVNULL, timeout=8
         )
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         log("ERROR no_se_pudo_leer_journal_dropbear")
-        return {}
-    active = {}
+        return [
+            (user, pid) for pid, user in DROPBEAR_ACTIVE.items()
+            if os.path.exists(f"/proc/{pid}") and is_dropbear_session(pid)
+        ]
+
+    new_cursor = None
     for line in raw.splitlines():
+        if line.startswith("-- cursor:"):
+            value = line.partition(":")[2].strip()
+            if value:
+                new_cursor = value
+            continue
         try:
             item = json.loads(line)
         except (ValueError, TypeError):
             continue
-        msg = str(item.get("MESSAGE", ""))
-        # Dropbear imprime [PID] dentro de MESSAGE; _PID puede ser el PID real.
-        m_pid = re.search(r"\[(\d+)\]", msg)
-        pid_text = m_pid.group(1) if m_pid else str(item.get("_PID", ""))
-        if not pid_text.isdigit():
+        if not isinstance(item, dict):
             continue
-        pid = int(pid_text)
-        auth = re.search(r"Password auth succeeded for '([^']+)'", msg)
-        done = re.search(r"Exit \(([^)]+)\)", msg)
-        if auth:
-            active[pid] = auth.group(1)
-        elif done:
-            active.pop(pid, None)
-    return [(user, pid) for pid, user in active.items()
-            if os.path.exists(f"/proc/{pid}") and is_dropbear_session(pid)]
+        _apply_dropbear_event(item)
+        cursor = item.get("__CURSOR")
+        if cursor:
+            new_cursor = str(cursor)
+
+    if new_cursor:
+        DROPBEAR_CURSOR = new_cursor
+
+    result = []
+    for pid, user in list(DROPBEAR_ACTIVE.items()):
+        if not os.path.exists(f"/proc/{pid}") or not is_dropbear_session(pid):
+            DROPBEAR_ACTIVE.pop(pid, None)
+        else:
+            result.append((user, pid))
+    return result
 
 
 def sessions():
     found = {}
     try:
         raw = subprocess.check_output(
-            ["ps", "-eo", "user=,pid=,args="], text=True,
-            stderr=subprocess.DEVNULL
+            ["ps", "-eo", "user=,pid=,args="],
+            text=True, stderr=subprocess.DEVNULL, timeout=5
         )
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raw = ""
+
     for line in raw.splitlines():
         parts = line.strip().split(None, 2)
         if len(parts) != 3:
@@ -842,15 +888,13 @@ def sessions():
         owner, pid_text, args = parts
         if not pid_text.isdigit():
             continue
-        pid = int(pid_text)
         try:
             pwd.getpwnam(owner)
         except KeyError:
             continue
-        # OpenSSH: cuenta solo el proceso de sesión, no sshd: [priv].
         if re.match(r"^sshd:\s*" + re.escape(owner) + r"(?:@|\s+\[|$)", args):
-            found.setdefault(owner, set()).add(pid)
-    # Dropbear se ejecuta como root: la asociación usuario-PID sale del journal.
+            found.setdefault(owner, set()).add(int(pid_text))
+
     for user, pid in dropbear_sessions():
         found.setdefault(user, set()).add(pid)
     return found
@@ -860,20 +904,24 @@ def main():
     if os.geteuid() != 0:
         print("El monitor debe ejecutarse como root.", file=sys.stderr)
         return 1
-    log("Monitor CHARLY iniciado; intervalo=5s; OpenSSH + Dropbear")
+
+    log(f"Monitor CHARLY optimizado iniciado; intervalo={INTERVAL}s; journal incremental")
     while True:
         configured = limits()
         active = sessions()
+
         for user, limit in configured.items():
             pids = list(active.get(user, set()))
-            # Orden real de antigüedad: inicio más antiguo primero.
             pids.sort(key=lambda pid: (proc_start(pid), pid))
             count = len(pids)
             if count <= limit:
                 continue
+
             keep, excess = pids[:limit], pids[limit:]
-            log(f"EXCESO usuario={user} sesiones={count} limite={limit} conservar={','.join(map(str, keep))} cerrar={','.join(map(str, excess))}")
-            # Nunca toca las sesiones que están dentro del límite.
+            log(
+                f"EXCESO usuario={user} sesiones={count} limite={limit} "
+                f"conservar={','.join(map(str, keep))} cerrar={','.join(map(str, excess))}"
+            )
             for pid in excess:
                 try:
                     os.kill(pid, signal.SIGTERM)
@@ -881,16 +929,21 @@ def main():
                     pass
                 except PermissionError:
                     log(f"ERROR sin_permiso usuario={user} pid={pid}")
+
             time.sleep(1)
-            still = sessions().get(user, set())
             for pid in excess:
-                if pid in still:
+                if os.path.exists(f"/proc/{pid}"):
                     try:
                         os.kill(pid, signal.SIGKILL)
                     except (ProcessLookupError, PermissionError):
                         pass
-            remaining = len(sessions().get(user, set()))
-            log(f"ACCION usuario={user} excedentes={len(excess)} sesiones_restantes={remaining} limite={limit}")
+
+            remaining = sum(1 for pid in keep if os.path.exists(f"/proc/{pid}"))
+            log(
+                f"ACCION usuario={user} excedentes={len(excess)} "
+                f"sesiones_restantes_aprox={remaining} limite={limit}"
+            )
+
         time.sleep(INTERVAL)
 
 
@@ -316190,7 +316243,7 @@ charly_resumen_puertos() {
 
 charly_info_vps() {
     local os ram swap disco cpu carga ip zona
-    local cpu1 idle1 cpu2 idle2 diff_total diff_idle
+    local cpu1 cpu2 idle1 idle2 total1 total2 diff_total diff_idle
     os=${CHARLY_OS:-$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Ubuntu}")}
     ip=${CHARLY_IP:-$(hostname -I 2>/dev/null | awk '{print $1}')}
     zona=${CHARLY_ZONA:-"No disponible"}
@@ -316199,32 +316252,17 @@ charly_info_vps() {
     disco=$(df -hP / 2>/dev/null | awk 'NR==2 {print $4 " libre"}')
     carga=$(awk '{print $1 " (1 min)"}' /proc/loadavg 2>/dev/null)
 
-    # CPU real: diferencia de dos muestras de /proc/stat.
-    # Cuenta user..steal; guest/guest_nice no se suman porque ya están incluidos.
-    read -r cpu1 idle1 < <(awk '
-        /^cpu / {
-            total=0
-            for (i=2; i<=9 && i<=NF; i++) total += $i
-            idle=$5+$6
-            print total, idle
-            exit
-        }' /proc/stat)
-    sleep 1
-    read -r cpu2 idle2 < <(awk '
-        /^cpu / {
-            total=0
-            for (i=2; i<=9 && i<=NF; i++) total += $i
-            idle=$5+$6
-            print total, idle
-            exit
-        }' /proc/stat)
-
-    if [[ "$cpu1" =~ ^[0-9]+$ && "$cpu2" =~ ^[0-9]+$ &&
-          "$idle1" =~ ^[0-9]+$ && "$idle2" =~ ^[0-9]+$ ]]; then
+    # Medición de CPU con dos lecturas de /proc/stat; no necesita top ni mpstat.
+    read -r cpu1 idle1 < <(awk '/^cpu / {idle=$5+$6; total=0; for(i=2;i<=NF;i++) total+=$i; print total, idle; exit}' /proc/stat)
+    sleep 0.2
+    read -r cpu2 idle2 < <(awk '/^cpu / {idle=$5+$6; total=0; for(i=2;i<=NF;i++) total+=$i; print total, idle; exit}' /proc/stat)
+    if [[ "$cpu1" =~ ^[0-9]+$ && "$cpu2" =~ ^[0-9]+$ && "$idle1" =~ ^[0-9]+$ && "$idle2" =~ ^[0-9]+$ ]]; then
         diff_total=$((cpu2-cpu1))
         diff_idle=$((idle2-idle1))
-        if (( diff_total > 0 && diff_idle >= 0 && diff_idle <= diff_total )); then
-            cpu=$(( 100 * (diff_total-diff_idle) / diff_total ))
+        if (( diff_total > 0 )); then
+            cpu=$(( (100*(diff_total-diff_idle))/diff_total ))
+            (( cpu < 0 )) && cpu=0
+            (( cpu > 100 )) && cpu=100
             cpu="${cpu}%"
         else
             cpu="N/D"
