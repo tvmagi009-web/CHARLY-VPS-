@@ -138,7 +138,8 @@ nuevo_usuario_ssh() {
 
 remover_usuario_ssh() {
     local db="/etc/CHARLY/config/ssh_users.db"
-    local u pass fecha n seleccion usuario respuesta tmp
+    local u pass fecha limite n seleccion usuario respuesta tmp fecha_epoch hoy_epoch intento
+    local -a usuarios=()
 
     while true; do
         clear
@@ -147,24 +148,30 @@ remover_usuario_ssh() {
         linea
         printf " ${C}%-3s %-14s %-14s %-12s %-8s${N}\n" "#" "Usuario" "Contraseña" "Fecha" "Día Lim"
 
-        local -a usuarios=()
-
+        usuarios=()
         if [[ -f "$db" ]]; then
-            while IFS=$'\t' read -r u pass fecha; do
-                [[ -z "$u" ]] && continue
+            while IFS=$'\t' read -r u pass fecha limite || [[ -n "$u" ]]; do
+                [[ -n "$u" ]] || continue
                 id "$u" >/dev/null 2>&1 || continue
                 usuarios+=("$u")
                 n=${#usuarios[@]}
-                local vencimiento dias
-                vencimiento=$(date -d "$fecha" +%d/%m/%y 2>/dev/null)
-                dias=$(( ($(date -d "$fecha" +%s) - $(date +%s)) / 86400 ))
-                (( dias < 0 )) && dias=0
-                printf " ${G}%-3s${N} %-14s %-14s %-12s %-8s\n" "$n." "$u" "$pass" "$vencimiento" "$dias"
+
+                if fecha_epoch=$(date -d "$fecha" +%s 2>/dev/null); then
+                    hoy_epoch=$(date +%s)
+                    dias=$(( (fecha_epoch - hoy_epoch) / 86400 ))
+                    (( dias < 0 )) && dias=0
+                    vencimiento=$(date -d "$fecha" +%d/%m/%y 2>/dev/null)
+                else
+                    dias="?"
+                    vencimiento="FECHA?"
+                fi
+
+                printf " ${G}%-3s${N} %-14s %-14s %-12s %-8s\n" \
+                    "$n." "$u" "$pass" "$vencimiento" "$dias"
             done < "$db"
         fi
 
         (( ${#usuarios[@]} == 0 )) && echo -e " ${Y}No hay usuarios registrados en CHARLY.${N}"
-
         echo
         echo -e " ${R}[0]${N}   VOLVER"
         linea
@@ -172,7 +179,6 @@ remover_usuario_ssh() {
         read -r -p " [Seleccione una opción] ➜ " seleccion
 
         [[ "$seleccion" == "0" ]] && return
-
         if [[ ! "$seleccion" =~ ^[0-9]+$ ]] ||
            (( seleccion < 1 || seleccion > ${#usuarios[@]} )); then
             echo -e "${R}Selección inválida.${N}"
@@ -181,10 +187,9 @@ remover_usuario_ssh() {
         fi
 
         usuario="${usuarios[$((seleccion-1))]}"
-
         echo
         echo -e "${Y}Usuario seleccionado: ${C}$usuario${N}"
-        read -r -p "¿Confirmas eliminar este usuario? (S/N): " respuesta
+        read -r -p "¿Confirmas eliminar este usuario y cerrar sus conexiones activas? (S/N): " respuesta
 
         if [[ ! "$respuesta" =~ ^[Ss]$ ]]; then
             echo -e "${Y}Eliminación cancelada.${N}"
@@ -192,28 +197,62 @@ remover_usuario_ssh() {
             continue
         fi
 
-        if ! userdel -r -- "$usuario"; then
-            echo -e "${R}No se pudo eliminar la cuenta Linux. Registro conservado.${N}"
+        # Preparar primero el registro nuevo; si falla, no tocar la cuenta Linux.
+        tmp=$(mktemp "${db}.tmp.XXXXXX") || {
+            echo -e "${R}No se pudo preparar la actualización de la base de datos.${N}"
+            sleep 3
+            return
+        }
+        if ! awk -F '\t' -v u="$usuario" '$1 != u' "$db" > "$tmp"; then
+            rm -f -- "$tmp"
+            echo -e "${R}No se pudo preparar el registro. La cuenta no fue modificada.${N}"
+            sleep 3
+            continue
+        fi
+        chmod 600 "$tmp"
+
+        # Cerrar las sesiones y solicitar el cierre ordenado de sus procesos.
+        if command -v loginctl >/dev/null 2>&1; then
+            loginctl terminate-user "$usuario" >/dev/null 2>&1 || true
+        fi
+        if command -v pkill >/dev/null 2>&1; then
+            pkill -TERM -u "$usuario" >/dev/null 2>&1 || true
+        fi
+
+        for ((intento=0; intento<5; intento++)); do
+            pgrep -u "$usuario" >/dev/null 2>&1 || break
+            sleep 1
+        done
+
+        if pgrep -u "$usuario" >/dev/null 2>&1; then
+            rm -f -- "$tmp"
+            echo -e "${R}No se eliminó: el usuario todavía tiene procesos activos.${N}"
+            echo -e "${Y}Revisa esos procesos antes de volver a intentarlo.${N}"
             sleep 3
             continue
         fi
 
-        tmp=$(mktemp) || {
-            echo -e "${R}No se pudo actualizar la base de datos.${N}"
+        if ! userdel -r -- "$usuario"; then
+            rm -f -- "$tmp"
+            echo -e "${R}No se pudo eliminar la cuenta Linux. El registro se conservó.${N}"
             sleep 3
+            continue
+        fi
+
+        if ! mv -f -- "$tmp" "$db"; then
+            rm -f -- "$tmp"
+            echo -e "${R}La cuenta Linux fue eliminada, pero no se pudo actualizar la base de datos.${N}"
+            echo -e "${Y}Revisa $db antes de volver a ejecutar la eliminación.${N}"
+            sleep 4
             return
-        }
+        fi
 
-        awk -F '\t' -v u="$usuario" '$1 != u' "$db" > "$tmp"
-        chmod 600 "$tmp"
-        mv "$tmp" "$db"
-
-        echo -e "${G}Usuario $usuario eliminado correctamente.${N}"
+        chmod 600 "$db"
+        echo -e "${G}Usuario $usuario eliminado correctamente de Linux y CHARLY.${N}"
         read -r -p "Presiona ENTER para continuar..."
         return
     done
 }
-
 
 renovar_usuario_ssh() {
     local db="/etc/CHARLY/config/ssh_users.db"
