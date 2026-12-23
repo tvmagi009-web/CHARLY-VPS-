@@ -611,7 +611,9 @@ monitor_usuarios_ssh() {
     trap 'rm -f "$tmp_ps" "$tmp_db" "$tmp_drop"' RETURN
 
     while true; do
-        clear
+        # Redibujar en el mismo lugar sin limpiar toda la pantalla (evita el parpadeo).
+        tput cup 0 0 2>/dev/null || printf '\033[H'
+        tput ed 2>/dev/null || printf '\033[J'
         linea
         echo -e "                  ${W}MONITOR DE USUARIOS SSH${N}"
         linea
@@ -316188,6 +316190,7 @@ charly_resumen_puertos() {
 
 charly_info_vps() {
     local os ram swap disco cpu carga ip zona
+    local cpu1 cpu2 idle1 idle2 total1 total2 diff_total diff_idle
     os=${CHARLY_OS:-$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Ubuntu}")}
     ip=${CHARLY_IP:-$(hostname -I 2>/dev/null | awk '{print $1}')}
     zona=${CHARLY_ZONA:-"No disponible"}
@@ -316195,6 +316198,26 @@ charly_info_vps() {
     swap=$(awk '/SwapTotal/ {t=int($2/1024)} /SwapFree/ {f=int($2/1024)} END {if(t>0) printf "%d/%d MB",t-f,t; else print "0 MB"}' /proc/meminfo 2>/dev/null)
     disco=$(df -hP / 2>/dev/null | awk 'NR==2 {print $4 " libre"}')
     carga=$(awk '{print $1 " (1 min)"}' /proc/loadavg 2>/dev/null)
+
+    # Medición de CPU con dos lecturas de /proc/stat; no necesita top ni mpstat.
+    read -r cpu1 idle1 < <(awk '/^cpu / {idle=$5+$6; total=0; for(i=2;i<=NF;i++) total+=$i; print total, idle; exit}' /proc/stat)
+    sleep 0.2
+    read -r cpu2 idle2 < <(awk '/^cpu / {idle=$5+$6; total=0; for(i=2;i<=NF;i++) total+=$i; print total, idle; exit}' /proc/stat)
+    if [[ "$cpu1" =~ ^[0-9]+$ && "$cpu2" =~ ^[0-9]+$ && "$idle1" =~ ^[0-9]+$ && "$idle2" =~ ^[0-9]+$ ]]; then
+        diff_total=$((cpu2-cpu1))
+        diff_idle=$((idle2-idle1))
+        if (( diff_total > 0 )); then
+            cpu=$(( (100*(diff_total-diff_idle))/diff_total ))
+            (( cpu < 0 )) && cpu=0
+            (( cpu > 100 )) && cpu=100
+            cpu="${cpu}%"
+        else
+            cpu="N/D"
+        fi
+    else
+        cpu="N/D"
+    fi
+
     [[ -n "$ram" ]] || ram="N/D"
     [[ -n "$swap" ]] || swap="N/D"
     [[ -n "$disco" ]] || disco="N/D"
@@ -316208,6 +316231,7 @@ charly_info_vps() {
     printf " ${B}│${N} ${C}IP:${N}       ${G}%-33.33s${N} ${B}│${N}\n" "${ip:-No disponible}"
     printf " ${B}│${N} ${C}ZONA:${N}     ${G}%-33.33s${N} ${B}│${N}\n" "$zona"
     printf " ${B}├──────────────────────────────────────────┤${N}\n"
+    printf " ${B}│${N} ${Y}CPU:${N}      ${G}%-33.33s${N} ${B}│${N}\n" "$cpu"
     printf " ${B}│${N} ${Y}RAM:${N}      ${G}%-33.33s${N} ${B}│${N}\n" "$ram"
     printf " ${B}│${N} ${Y}SWAP:${N}     ${G}%-33.33s${N} ${B}│${N}\n" "$swap"
     printf " ${B}│${N} ${Y}DISCO:${N}    ${G}%-33.33s${N} ${B}│${N}\n" "$disco"
