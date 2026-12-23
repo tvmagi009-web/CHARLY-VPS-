@@ -138,7 +138,7 @@ nuevo_usuario_ssh() {
 
 remover_usuario_ssh() {
     local db="/etc/CHARLY/config/ssh_users.db"
-    local u pass fecha limite n seleccion usuario respuesta tmp fecha_epoch hoy_epoch intento
+    local u pass fecha limite n seleccion usuario respuesta tmp fecha_epoch hoy_epoch dias vencimiento intento
     local -a usuarios=()
 
     while true; do
@@ -147,15 +147,13 @@ remover_usuario_ssh() {
         echo -e "                 ${W}REMOVER USUARIO 🗑️${N}"
         linea
         printf " ${C}%-3s %-14s %-14s %-12s %-8s${N}\n" "#" "Usuario" "Contraseña" "Fecha" "Día Lim"
-
         usuarios=()
+
         if [[ -f "$db" ]]; then
             while IFS=$'\t' read -r u pass fecha limite || [[ -n "$u" ]]; do
                 [[ -n "$u" ]] || continue
                 id "$u" >/dev/null 2>&1 || continue
                 usuarios+=("$u")
-                n=${#usuarios[@]}
-
                 if fecha_epoch=$(date -d "$fecha" +%s 2>/dev/null); then
                     hoy_epoch=$(date +%s)
                     dias=$(( (fecha_epoch - hoy_epoch) / 86400 ))
@@ -165,9 +163,8 @@ remover_usuario_ssh() {
                     dias="?"
                     vencimiento="FECHA?"
                 fi
-
                 printf " ${G}%-3s${N} %-14s %-14s %-12s %-8s\n" \
-                    "$n." "$u" "$pass" "$vencimiento" "$dias"
+                    "${#usuarios[@]}." "$u" "$pass" "$vencimiento" "$dias"
             done < "$db"
         fi
 
@@ -176,49 +173,41 @@ remover_usuario_ssh() {
         echo -e " ${R}[0]${N}   VOLVER"
         linea
         echo
-        read -r -p " [Seleccione una opción] ➜ " seleccion
-
+        read -r -p " [Seleccione una opción] ➜ " seleccion || return
         [[ "$seleccion" == "0" ]] && return
+
         if [[ ! "$seleccion" =~ ^[0-9]+$ ]] ||
            (( seleccion < 1 || seleccion > ${#usuarios[@]} )); then
             echo -e "${R}Selección inválida.${N}"
-            sleep 2
+            sleep 1
             continue
         fi
 
         usuario="${usuarios[$((seleccion-1))]}"
         echo
         echo -e "${Y}Usuario seleccionado: ${C}$usuario${N}"
-        read -r -p "¿Confirmas eliminar este usuario y cerrar sus conexiones activas? (S/N): " respuesta
-
-        if [[ ! "$respuesta" =~ ^[Ss]$ ]]; then
+        read -r -p "¿Confirmas eliminar este usuario y cerrar sus sesiones? (S/N): " respuesta
+        [[ "$respuesta" =~ ^[Ss]$ ]] || {
             echo -e "${Y}Eliminación cancelada.${N}"
-            sleep 2
+            sleep 1
             continue
-        fi
+        }
 
-        # Preparar primero el registro nuevo; si falla, no tocar la cuenta Linux.
         tmp=$(mktemp "${db}.tmp.XXXXXX") || {
-            echo -e "${R}No se pudo preparar la actualización de la base de datos.${N}"
-            sleep 3
+            echo -e "${R}No se pudo preparar el registro.${N}"
+            sleep 2
             return
         }
         if ! awk -F '\t' -v u="$usuario" '$1 != u' "$db" > "$tmp"; then
             rm -f -- "$tmp"
-            echo -e "${R}No se pudo preparar el registro. La cuenta no fue modificada.${N}"
-            sleep 3
+            echo -e "${R}No se pudo preparar el registro; cuenta intacta.${N}"
+            sleep 2
             continue
         fi
         chmod 600 "$tmp"
 
-        # Cerrar las sesiones y solicitar el cierre ordenado de sus procesos.
-        if command -v loginctl >/dev/null 2>&1; then
-            loginctl terminate-user "$usuario" >/dev/null 2>&1 || true
-        fi
-        if command -v pkill >/dev/null 2>&1; then
-            pkill -TERM -u "$usuario" >/dev/null 2>&1 || true
-        fi
-
+        command -v loginctl >/dev/null 2>&1 && loginctl terminate-user "$usuario" >/dev/null 2>&1 || true
+        command -v pkill >/dev/null 2>&1 && pkill -TERM -u "$usuario" >/dev/null 2>&1 || true
         for ((intento=0; intento<5; intento++)); do
             pgrep -u "$usuario" >/dev/null 2>&1 || break
             sleep 1
@@ -226,29 +215,26 @@ remover_usuario_ssh() {
 
         if pgrep -u "$usuario" >/dev/null 2>&1; then
             rm -f -- "$tmp"
-            echo -e "${R}No se eliminó: el usuario todavía tiene procesos activos.${N}"
-            echo -e "${Y}Revisa esos procesos antes de volver a intentarlo.${N}"
-            sleep 3
+            echo -e "${R}El usuario aún tiene procesos activos; no se eliminó.${N}"
+            sleep 2
             continue
         fi
 
         if ! userdel -r -- "$usuario"; then
             rm -f -- "$tmp"
-            echo -e "${R}No se pudo eliminar la cuenta Linux. El registro se conservó.${N}"
-            sleep 3
+            echo -e "${R}Linux rechazó la eliminación. Registro conservado.${N}"
+            sleep 2
             continue
         fi
 
         if ! mv -f -- "$tmp" "$db"; then
             rm -f -- "$tmp"
-            echo -e "${R}La cuenta Linux fue eliminada, pero no se pudo actualizar la base de datos.${N}"
-            echo -e "${Y}Revisa $db antes de volver a ejecutar la eliminación.${N}"
-            sleep 4
+            echo -e "${R}Cuenta eliminada en Linux, pero falló la actualización del registro.${N}"
+            sleep 3
             return
         fi
-
         chmod 600 "$db"
-        echo -e "${G}Usuario $usuario eliminado correctamente de Linux y CHARLY.${N}"
+        echo -e "${G}Usuario $usuario eliminado correctamente.${N}"
         read -r -p "Presiona ENTER para continuar..."
         return
     done
@@ -316205,31 +316191,18 @@ charly_resumen_puertos() {
 
 
 charly_info_vps() {
-    local os ip zona ram swap disco cpu top charly_id
-
-    os=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Ubuntu}")
-    ip=$(curl -4fsS --max-time 3 https://api.ipify.org 2>/dev/null)
-    [[ -n "$ip" ]] || ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    zona=$(timedatectl show -p Timezone --value 2>/dev/null)
-    [[ -n "$zona" ]] || zona="No disponible"
-
-    ram=$(free -m | awk '/^Mem:/ {printf "%s/%s MB",$3,$2}')
-    swap=$(free -m | awk '/^Swap:/ {printf "%s/%s MB",$3,$2}')
-    disco=$(df -hP / | awk 'NR==2 {print $4 " libre"}')
-
-    cpu=$(LC_ALL=C top -bn1 2>/dev/null |
-        awk '/Cpu\(s\)/ {
-            for(i=1;i<=NF;i++)
-                if($i ~ /^id,?$/) {
-                    printf "%.0f%%",100-$(i-1)
-                    exit
-                }
-        }')
-    [[ -n "$cpu" ]] || cpu="N/D"
-
-    top=$(ps -eo comm,%cpu --sort=-%cpu 2>/dev/null |
-        awk 'NR==2 {printf "%s (%.0f%%)",$1,$2}')
-    [[ -n "$top" ]] || top="N/D"
+    local os ram swap disco cpu carga ip zona
+    os=${CHARLY_OS:-$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Ubuntu}")}
+    ip=${CHARLY_IP:-$(hostname -I 2>/dev/null | awk '{print $1}')}
+    zona=${CHARLY_ZONA:-"No disponible"}
+    ram=$(awk '/MemTotal/ {t=int($2/1024)} /MemAvailable/ {a=int($2/1024)} END {if(t>0) printf "%d/%d MB",t-a,t}' /proc/meminfo 2>/dev/null)
+    swap=$(awk '/SwapTotal/ {t=int($2/1024)} /SwapFree/ {f=int($2/1024)} END {if(t>0) printf "%d/%d MB",t-f,t; else print "0 MB"}' /proc/meminfo 2>/dev/null)
+    disco=$(df -hP / 2>/dev/null | awk 'NR==2 {print $4 " libre"}')
+    carga=$(awk '{print $1 " (1 min)"}' /proc/loadavg 2>/dev/null)
+    [[ -n "$ram" ]] || ram="N/D"
+    [[ -n "$swap" ]] || swap="N/D"
+    [[ -n "$disco" ]] || disco="N/D"
+    [[ -n "$carga" ]] || carga="N/D"
 
     echo
     printf " ${B}┌──────────────────────────────────────────┐${N}\n"
@@ -316242,14 +316215,14 @@ charly_info_vps() {
     printf " ${B}│${N} ${Y}RAM:${N}      ${G}%-33.33s${N} ${B}│${N}\n" "$ram"
     printf " ${B}│${N} ${Y}SWAP:${N}     ${G}%-33.33s${N} ${B}│${N}\n" "$swap"
     printf " ${B}│${N} ${Y}DISCO:${N}    ${G}%-33.33s${N} ${B}│${N}\n" "$disco"
-    printf " ${B}│${N} ${Y}CPU:${N}      ${G}%-33.33s${N} ${B}│${N}\n" "$cpu"
-    printf " ${B}│${N} ${Y}MAYOR USO:${N} ${G}%-32.32s${N} ${B}│${N}\n" "$top"
+    printf " ${B}│${N} ${Y}CARGA:${N}    ${G}%-33.33s${N} ${B}│${N}\n" "$carga"
     printf " ${B}├──────────────────────────────────────────┤${N}\n"
     printf " ${B}│${N} ${C}RESELLER:${N} ${Y}%-32.32s${N} ${B}│${N}\n" "No configurado"
     printf " ${B}│${N} ${C}LICENCIA:${N} ${Y}%-32.32s${N} ${B}│${N}\n" "No configurada"
-    printf " ${B}│${N} ${C}CHARLY VPS:${N} ${G}%-32.32s${N} ${B}│${N}\\n" "Version libre"
+    printf " ${B}│${N} ${C}CHARLY VPS:${N} ${G}%-32.32s${N} ${B}│${N}\n" "Version libre"
     printf " ${B}└──────────────────────────────────────────┘${N}\n"
 }
+
 charly_actualizar_script() {
     local url tmp nuevo backup
     url="https://raw.githubusercontent.com/tvmagi009-web/CHARLY-VPS-/main/charly"
@@ -316363,7 +316336,7 @@ CHARLY_AUTO
 menu_principal() {
     local op
     CHARLY_OS=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Ubuntu}")
-    CHARLY_IP=$(curl -4fsS --max-time 3 https://api.ipify.org 2>/dev/null)
+    CHARLY_IP=$(curl -4fsS --connect-timeout 1 --max-time 1 https://api.ipify.org 2>/dev/null)
     [[ -n "$CHARLY_IP" ]] || CHARLY_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
     CHARLY_ZONA=$(timedatectl show -p Timezone --value 2>/dev/null)
     [[ -n "$CHARLY_ZONA" ]] || CHARLY_ZONA="No disponible"
