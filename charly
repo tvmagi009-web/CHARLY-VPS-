@@ -894,7 +894,7 @@ def sessions():
             continue
         # Contar solo el proceso de sesión autenticada de OpenSSH.
         # Excluir procesos auxiliares [priv], [net] y conexiones unknown.
-        if re.match(r"^sshd:\\s*" + re.escape(owner) + r"(?:@|$)", args):
+        if re.match(r"^sshd:\s*" + re.escape(owner) + r"(?:@|$)", args):
             found.setdefault(owner, set()).add(int(pid_text))
 
     for user, pid in dropbear_sessions():
